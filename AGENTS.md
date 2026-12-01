@@ -1,6 +1,6 @@
 # AGENTS.md — Guía Operativa para Desarrolladores y Agentes de Código
 
-Instrucciones operativas para humanos y asistentes de programación (Antigravity, Claude Code, Cursor, Codex, etc.) que trabajen sobre el Starter Kit `aieng-utn-rag-challenge`.
+Instrucciones operativas para humanos y asistentes de programación (Opencode, Antigravity, Claude Code, Cursor, Codex, etc.) que trabajen sobre el Starter Kit `aieng-utn-rag-challenge`.
 
 ---
 
