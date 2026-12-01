@@ -38,6 +38,7 @@ try:
         detect_scale_hint,
         inspect_table,
         normalize_expression,
+        rescale_operands_to_evidence,
         safe_calculate,
         search_notes,
         verify_operands_grounded_in_evidence,
@@ -52,6 +53,7 @@ except ImportError:  # pragma: no cover - ejecución como paquete plano
         detect_scale_hint,
         inspect_table,
         normalize_expression,
+        rescale_operands_to_evidence,
         safe_calculate,
         search_notes,
         verify_operands_grounded_in_evidence,
@@ -548,6 +550,7 @@ class FinalAnswer:
 def _finalize(
     proposal: Proposal | None,
     case: CaseInput,
+    ctx: CaseContext,
     trace: _Trace,
 ) -> FinalAnswer:
     if proposal is None:
@@ -568,6 +571,38 @@ def _finalize(
         {"expression": expression},
         f"grounded={grounded} missing={missing}",
     )
+    scale = proposal.scale
+    if not grounded:
+        # El modelo a veces "normaliza" la escala de la tabla por su cuenta
+        # (escribe 1791790000 en vez de 1791790). Si TODOS los operandos
+        # comparten el mismo factor 10^k, se reescriben con los valores reales
+        # de la evidencia en vez de abandonar el caso. Solo si el factor no
+        # altera la interpretación: escala percent (se cancela en el cociente)
+        # o con hint de escala del propio caso para re-declarar la unidad.
+        rescaled = rescale_operands_to_evidence(
+            expression, case.table, case.paragraphs
+        )
+        if rescaled is not None and (
+            scale == "percent" or ctx.scale_hint is not None
+        ):
+            expression, factor = rescaled
+            if scale != "percent":
+                # La expresión original estaba en otra magnitud: la nueva está
+                # en las unidades de la tabla, que es lo que dice el hint.
+                scale = ctx.scale_hint
+            trace.add(
+                "rescale_operands_to_evidence",
+                {"factor": factor, "scale": scale},
+                expression,
+            )
+            grounded, missing = verify_operands_grounded_in_evidence(
+                expression, case.table, case.paragraphs
+            )
+            trace.add(
+                "verify_operands_grounded_in_evidence",
+                {"expression": expression},
+                f"grounded={grounded} missing={missing}",
+            )
     if not grounded:
         return FinalAnswer(
             Verdict.ABSTAIN,
@@ -588,8 +623,8 @@ def _finalize(
 
     derivation = cleaned
     if expression != proposal.expression:
-        derivation = f"{cleaned}  # percent fix"
-    return FinalAnswer(Verdict.SOLVED, float(value), proposal.scale, derivation)
+        derivation = f"{cleaned}  # ajustado a la evidencia"
+    return FinalAnswer(Verdict.SOLVED, float(value), scale, derivation)
 
 
 # --------------------------------------------------------------------------- #
@@ -662,7 +697,7 @@ def solve_case(
                     audit_data, "auditor", case_input, ctx, trace
                 )
 
-    answer = _finalize(final_cand, case_input, trace)
+    answer = _finalize(final_cand, case_input, ctx, trace)
 
     return CaseOutput(
         case_id=case_input.case_id,

@@ -121,6 +121,82 @@ class TestAbstainPaths(unittest.TestCase):
         self.assertIn("2019", user_prompt)
 
 
+class TestRescaledOperands(unittest.TestCase):
+    """El modelo a veces escribe los operandos en otra magnitud (x1000).
+
+    El guardrail debe normalizarlos a los valores de la evidencia en vez de
+    abstenerse (patrón de dev_008) o devolver un valor en la unidad equivocada.
+    """
+
+    def test_percent_change_rescaled_operands_normalized(self) -> None:
+        case = CaseInput(
+            case_id="rescale_pct",
+            question=(
+                "What is the percentage change in total net sales "
+                "between 2018 and 2019?"
+            ),
+            table=[
+                ["", "2019", "2018"],
+                ["Total net sales", "1,791,790", "1,562,474"],
+            ],
+            paragraphs=[
+                Paragraph(index=1, text="Net sales are reported in thousands.")
+            ],
+        )
+        llm = ScriptedLLM(
+            [analyst_response(expression="(1791790000-1562474000)/1562474000")]
+        )
+        out = solve_case(case, llm=llm, config=AgentConfig(level=1))
+
+        self.assertEqual(out.verdict, Verdict.SOLVED)
+        expected = (1791790 - 1562474) / 1562474 * 100
+        self.assertAlmostEqual(out.primary_value or 0.0, expected, places=6)
+        self.assertEqual(out.scale, "percent")
+        self.assertIn(
+            "rescale_operands_to_evidence",
+            [s.tool_name for s in out.execution_trace],
+        )
+        self.assertEqual(
+            out.usage.total_tokens,
+            out.usage.prompt_tokens + out.usage.completion_tokens,
+        )
+        self.assertGreaterEqual(out.usage.llm_calls, 1)
+
+    def test_magnitude_operands_rescaled_and_scale_from_hint(self) -> None:
+        case = CaseInput(
+            case_id="rescale_mag",
+            question="What was the change in total revenue between 2018 and 2019?",
+            table=[
+                ["", "2019", "2018"],
+                ["", "(in thousands)", "(in thousands)"],
+                ["Total revenue", "4,500.5", "4,100.2"],
+            ],
+            paragraphs=[
+                Paragraph(index=1, text="Revenue is reported in thousands.")
+            ],
+        )
+        # Escala null explícita del modelo: tras normalizar, la unidad declarada
+        # debe ser la de la tabla (hint), no la del modelo.
+        llm = ScriptedLLM(
+            [analyst_response(expression="4500500-4100200", scale=None)]
+        )
+        out = solve_case(case, llm=llm, config=AgentConfig(level=1))
+
+        self.assertEqual(out.verdict, Verdict.SOLVED)
+        self.assertAlmostEqual(out.primary_value or 0.0, 400.3, places=6)
+        self.assertEqual(out.scale, "thousand")
+        self.assertIn(
+            "rescale_operands_to_evidence",
+            [s.tool_name for s in out.execution_trace],
+        )
+        # CaseOutput sigue siendo válido para el evaluador
+        CaseOutput.model_validate(out.model_dump())
+        self.assertEqual(
+            out.usage.total_tokens,
+            out.usage.prompt_tokens + out.usage.completion_tokens,
+        )
+
+
 class TestLevel3Flow(unittest.TestCase):
     def test_three_nodes_and_telemetry(self) -> None:
         responses = [

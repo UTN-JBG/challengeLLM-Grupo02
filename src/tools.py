@@ -32,6 +32,7 @@ __all__ = [
     "extract_operands",
     "evidence_numbers",
     "verify_operands_grounded_in_evidence",
+    "rescale_operands_to_evidence",
     "detect_missing_years",
 ]
 
@@ -411,9 +412,15 @@ def _is_structural(value: float) -> bool:
 
 
 def extract_operands(expression: str) -> list[float]:
+    """Operandos numéricos de una expresión, **sin signo**.
+
+    El guion de la resta (`a - b`) no forma parte del operando: si se capturara,
+    el reporte de `missing` mostraría números negativos espurios como
+    `-1562474000`. El grounding compara valores absolutos de todos modos.
+    """
     cleaned = normalize_expression(expression)
     values: list[float] = []
-    for token in re.findall(r"-?\d+(?:\.\d+)?", cleaned):
+    for token in re.findall(r"\d+(?:\.\d+)?", cleaned):
         try:
             values.append(float(token))
         except ValueError:
@@ -456,6 +463,90 @@ def verify_operands_grounded_in_evidence(
         if not any(abs(e - target) <= max(tol, 1e-9 * target) for e in evidence):
             missing.append(_trim_number(value))
     return (not missing, missing)
+
+
+def rescale_operands_to_evidence(
+    expression: str,
+    table: Sequence[Sequence[str]],
+    paragraphs: Sequence[Any],
+    max_power: int = 6,
+) -> tuple[str, float] | None:
+    """Si **todos** los operandos fallan el grounding pero coinciden con la
+    evidencia tras un factor ``10^k`` común, devuelve ``(expresión_reescrita,
+    factor)``.
+
+    Cubre el caso frecuente en el que el modelo \"normaliza\" la escala de la
+    tabla por su cuenta (p. ej. escribe ``1791790000`` en vez de ``1791790``
+    porque la cabecera dice *in thousands*). En un *percentage change* ese
+    factor se cancela en el cociente, así que rechazarlo costaba un punto de
+    más (``ABSTAIN_CAUTIOUS``).
+
+    Reglas de seguridad:
+
+    * solo se reescriben operandos **no estructurales** (``100``, años, ...
+    se conservan tal cual);
+    * el factor debe ser el **mismo para todos** los operandos;
+    * si el grounding ya pasa, o no hay factor común, devuelve ``None`` y el
+      llamador mantiene el ``ABSTAIN`` original.
+
+    El llamador debe volver a verificar el grounding después de usarla.
+    """
+    cleaned = normalize_expression(expression)
+    evidence = evidence_numbers(table, paragraphs)
+    if not cleaned or not evidence:
+        return None
+
+    operands: list[tuple[re.Match[str], float]] = []
+    for match in re.finditer(r"\d+(?:\.\d+)?", cleaned):
+        try:
+            value = float(match.group(0))
+        except ValueError:
+            continue
+        if _is_structural(abs(value)):
+            continue
+        operands.append((match, value))
+    if not operands:
+        return None
+
+    values = [v for _, v in operands]
+
+    def grounded_at(factor: float) -> bool:
+        for value in values:
+            target = abs(value) / factor
+            if not any(
+                abs(e - target) <= max(1e-4, 1e-9 * target) for e in evidence
+            ):
+                return False
+        return True
+
+    if grounded_at(1.0):
+        return None  # ya grounded: no hay nada que corregir
+    for power in range(1, max_power + 1):
+        for factor in (10.0**power, 10.0 ** (-power)):
+            if grounded_at(factor):
+                return _rewrite_with_factor(cleaned, operands, factor), factor
+    return None
+
+
+def _rewrite_with_factor(
+    cleaned: str,
+    operands: Sequence[tuple[re.Match[str], float]],
+    factor: float,
+) -> str:
+    parts: list[str] = []
+    last = 0
+    for match, value in operands:
+        parts.append(cleaned[last:match.start()])
+        parts.append(_format_rescaled(value / factor))
+        last = match.end()
+    parts.append(cleaned[last:])
+    return "".join(parts)
+
+
+def _format_rescaled(value: float) -> str:
+    if float(value).is_integer() and abs(value) < 1e15:
+        return str(int(value))
+    return f"{value:.6f}".rstrip("0").rstrip(".")
 
 
 def _trim_number(value: float) -> str:

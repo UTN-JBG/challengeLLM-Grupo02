@@ -14,9 +14,11 @@ from src.tools import (  # noqa: E402
     detect_header_rows,
     detect_missing_years,
     detect_scale_hint,
+    extract_operands,
     inspect_table,
     normalize_expression,
     parse_number,
+    rescale_operands_to_evidence,
     safe_calculate,
     search_notes,
     verify_operands_grounded_in_evidence,
@@ -222,6 +224,71 @@ class TestGrounding(unittest.TestCase):
         )
         self.assertFalse(ok)
         self.assertIn("18111", missing)
+
+    def test_rest_minus_is_not_an_operand(self) -> None:
+        # El guion de la resta no debe reportarse como operando negativo.
+        self.assertEqual(extract_operands("(18111-9521)"), [18111.0, 9521.0])
+
+
+class TestRescale(unittest.TestCase):
+    """Normalización de operandos escritos en otra magnitud (x1000 / /1000)."""
+
+    TABLE = [
+        ["", "2019", "2018"],
+        ["Total net sales", "1,791,790", "1,562,474"],
+    ]
+
+    def test_common_factor_rewrite(self) -> None:
+        result = rescale_operands_to_evidence(
+            "((1791790000-1562474000)/1562474000)*100", self.TABLE, []
+        )
+        self.assertIsNotNone(result)
+        expression, factor = result  # type: ignore[misc]
+        self.assertEqual(factor, 1000.0)
+        ok, missing = verify_operands_grounded_in_evidence(
+            expression, self.TABLE, []
+        )
+        self.assertTrue(ok, missing)
+        self.assertIn("1791790", expression)
+        # la constante estructural *100 queda intacta
+        self.assertTrue(expression.rstrip().endswith("*100"))
+        self.assertAlmostEqual(
+            safe_calculate(expression), (1791790 - 1562474) / 1562474 * 100, places=6
+        )
+
+    def test_already_grounded_returns_none(self) -> None:
+        self.assertIsNone(
+            rescale_operands_to_evidence(
+                "(1791790-1562474)/1562474*100", self.TABLE, []
+            )
+        )
+
+    def test_partial_rescale_returns_none(self) -> None:
+        # Un solo operando reescalado: sin factor común no se toca nada.
+        self.assertIsNone(
+            rescale_operands_to_evidence(
+                "(1791790000-1562474)/1562474*100", self.TABLE, []
+            )
+        )
+
+    def test_divided_operands_rescaled_up(self) -> None:
+        # El modelo dividió en vez de multiplicar (escribió la unidad en vez
+        # de miles): factor 0.001 debe llevarlos de vuelta a la evidencia.
+        result = rescale_operands_to_evidence(
+            "(1791.79-1562.474)/1562.474", self.TABLE, []
+        )
+        self.assertIsNotNone(result)
+        expression, factor = result  # type: ignore[misc]
+        self.assertAlmostEqual(factor, 0.001)
+        ok, missing = verify_operands_grounded_in_evidence(
+            expression, self.TABLE, []
+        )
+        self.assertTrue(ok, missing)
+
+    def test_no_evidence_returns_none(self) -> None:
+        self.assertIsNone(
+            rescale_operands_to_evidence("(1791790000-1562474000)", [], [])
+        )
 
 
 class TestMissingYears(unittest.TestCase):
