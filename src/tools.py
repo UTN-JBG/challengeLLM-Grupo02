@@ -333,9 +333,11 @@ def safe_calculate(expression: str) -> float:
 # --------------------------------------------------------------------------- #
 
 _UNIT_PATTERNS: list[tuple[str, str]] = [
-    ("billion", r"\bbillion|\bbn\b|\$B\b"),
-    ("million", r"\bmillion|\bmm\b|\$M\b"),
-    ("thousand", r"\bthousand|\bin thousands\b|'000|\(000s\)|000s"),
+    # En minúsculas: _families() normaliza el texto a minúsculas antes de buscar
+    # (los patrones con mayúsculas, p. ej. antes "$M", nunca matcheaban).
+    ("billion", r"\bbillion|\bbn\b|\$b\b|£b\b|€b\b"),
+    ("million", r"\bmillion|\bmm\b|\$m\b|£m\b|€m\b"),
+    ("thousand", r"\bthousand|\bin thousands\b|['’]000|\(000s\)|000['’]?s"),
 ]
 
 _PERCENT_QUESTION_RE = re.compile(
@@ -352,7 +354,11 @@ _DIMENSIONLESS_RE = re.compile(
 def _families(text: str) -> set[str]:
     """Familias de unidad presentes en el texto (puede haber más de una)."""
     low = (text or "").lower()
-    return {name for name, pattern in _UNIT_PATTERNS if re.search(pattern, low)}
+    return {
+        name
+        for name, pattern in _UNIT_PATTERNS
+        if re.search(pattern, low, re.IGNORECASE)
+    }
 
 
 def detect_scale_hint(
