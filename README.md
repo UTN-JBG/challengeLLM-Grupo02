@@ -145,6 +145,48 @@ python scripts/start_tunnel.py
 
 ---
 
+## 🤖 Implementación del Agente (Nivel 3)
+
+El stub de `src/server.py` fue reemplazado por un pipeline modular **sin tocar** los
+invariantes (`src/schemas.py`, `src/evaluator.py`, `data/dev_set.json`, ni las rutas de
+`GET /health` y `POST /solve`):
+
+| Módulo | Responsabilidad |
+| :--- | :--- |
+| `src/tools.py` | Herramientas **deterministas**: `inspect_table` (alineación de columnas), `search_notes` (recuperación léxica), `safe_calculate` (aritmética vía **AST**, sin `eval()`), `detect_scale_hint` (escala advisory), `verify_operands_grounded_in_evidence` (anti-alucinación) y `detect_missing_years` (señal de columnas amputadas). |
+| `src/llm.py` | Cliente LLM único con 3 backends: `openai_compat` (Ollama local / APIs), `llama_cpp` (runtime Colab T4) y `script` (doble para tests). |
+| `src/telemetry.py` | Acumulador de `usage` por caso: garantiza `total == prompt + completion` y `llm_calls` real. |
+| `src/prompts.py` | Prompts de los tres nodos (Analista / Investigador / Auditor), con salida JSON estricta. |
+| `src/agent.py` | Orquestación, arbitraje, guardrails de grounding/escala/porcentaje y presupuesto de tiempo por caso. |
+| `src/server.py` | Sólo capa HTTP: valida con `CaseOutput.model_validate`, serializa casos con un lock y nunca devuelve 5xx. |
+
+**Flujo (Nivel 3):** contexto con *Retrieval Adaptativo* → **Analista** (1-shot) →
+guardrail de grounding (1 reintento con feedback) → **Investigador** independiente con
+herramientas → **arbitraje** → **Auditor** (grounding, orden temporal `Reciente - Base`,
+coherencia escala/%) → guardrails finales (`* 100` en percent, `safe_calculate`) → `CaseOutput`.
+
+**Niveles (`AGENT_LEVEL`, default `3`):**
+
+| Nivel | Nodos LLM/caso | Para qué sirve |
+| :--- | :---: | :--- |
+| `1` | 1 | Extracción 1-shot + guardrails: mínima latencia, referencia de costo. |
+| `2` | 2 | + Investigador independiente y arbitraje (segunda opinión). |
+| `3` | 3 | + Auditor. Recomendado en **Colab GPU T4**; en CPU local supera el presupuesto. |
+
+```bash
+cp .env.example .env            # y ajustar LLM_MODEL / LLM_PROVIDER según el entorno
+python scripts/probe_case.py --case dev_001 --level 1 --show-trace   # sondeo 1 caso
+python scripts/probe_case.py --limit 3 --level 1                     # sondeo rápido
+python -m unittest discover -s tests                                  # 42 tests (contrato + tools)
+```
+
+> **💡 En CPU local un caso de Nivel 1 tarda ~40 s** (medido con `qwen2.5:3b-instruct`);
+> el Nivel 3 necesita ~3 llamadas, por lo que **las corridas de 150 casos se hacen en
+> Colab GPU T4** (donde cada llamada cuesta 1–3 s) siguiendo el ciclo
+> `Host local -> GitHub -> Colab` de `AGENTS.md §3.1`.
+
+---
+
 ## 📚 Documentación Complementaria
 
 * [**Presentación Interactiva (`docs/guia_didactica.html`)**](./docs/guia_didactica.html): Versión web interactiva (abrir en el navegador) con diagramas clicables, simuladores de escala/puntaje y panel sincronizado de notas de estudio (`N`).
