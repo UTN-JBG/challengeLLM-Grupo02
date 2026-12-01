@@ -36,6 +36,7 @@ try:
     from .tools import (
         detect_missing_years,
         detect_scale_hint,
+        evidence_unit_families,
         inspect_table,
         normalize_expression,
         rescale_operands_to_evidence,
@@ -51,6 +52,7 @@ except ImportError:  # pragma: no cover - ejecución como paquete plano
     from tools import (
         detect_missing_years,
         detect_scale_hint,
+        evidence_unit_families,
         inspect_table,
         normalize_expression,
         rescale_operands_to_evidence,
@@ -62,6 +64,7 @@ except ImportError:  # pragma: no cover - ejecución como paquete plano
 __all__ = ["AgentConfig", "solve_case", "Proposal"]
 
 _VALID_SCALES = {"percent", "thousand", "million", "billion"}
+_MAGNITUDES = _VALID_SCALES - {"percent"}
 _SCALE_RE = re.compile(r"in (billions|millions|thousands)|'000|\(000s\)|000s", re.I)
 _FOOTNOTE_RE = re.compile(r"\((\d{1,2})\)")
 _MIN_STAGE_SECONDS = 12.0

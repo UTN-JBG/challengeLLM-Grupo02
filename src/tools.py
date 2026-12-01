@@ -31,6 +31,7 @@ __all__ = [
     "detect_scale_hint",
     "extract_operands",
     "evidence_numbers",
+    "evidence_unit_families",
     "verify_operands_grounded_in_evidence",
     "rescale_operands_to_evidence",
     "detect_missing_years",
@@ -397,6 +398,30 @@ def detect_scale_hint(
     if len(question_families) == 1:
         return question_families.pop()
     return None
+
+
+def evidence_unit_families(
+    table: Sequence[Sequence[str]],
+    paragraphs: Sequence[Any],
+    question: str = "",
+) -> set[str]:
+    """Familias de unidad (billion/million/thousand) presentes en **toda** la
+    evidencia + la pregunta.
+
+    Guardrail determinista de escala: si un nodo declara una escala magnética
+    pero **no existe ninguna etiqueta de unidad** en el caso, la escala no
+    tiene respaldo y debe forzarse a ``None``. Patrón de ``dev_010``: precios
+    ``$11.44``/``$9.47`` sin etiqueta que el modelo declaró ``"thousand"``
+    (GT: ``None``).
+
+    Seguro sobre ``dev_set``: los 61 casos GT con escala magnética tienen al
+    menos una etiqueta detectable (``$M``, ``£m``, ``(in 000's)``, ...), así
+    que el guardrail nunca los toca.
+    """
+    text = " ".join(" ".join(str(c) for c in row) for row in table)
+    text += " " + " ".join(_paragraph_text(p) for p in paragraphs)
+    text += " " + (question or "")
+    return _families(text)
 
 
 # --------------------------------------------------------------------------- #
