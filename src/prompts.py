@@ -27,9 +27,16 @@ _RULES = """STRICT RULES:
 2. Column order follows the table headers. Financial tables are usually ordered MOST RECENT YEAR FIRST.
 3. Temporal change = value(MOST RECENT YEAR) - value(OLDEST YEAR). Example: 2019 column minus 2018 column.
 4. "change" / "difference" / "increase or decrease" => plain subtraction, keep the table's unit (NO "* 100").
+   Exception: "percentage difference between ..." => rule 5b, NOT this rule.
 5. "percentage change" / "percent" => ((new - old) / old) * 100 and scale must be "percent".
-6. "as a percentage of" / "percentage constitution" / "share of" / "part of" => (X / Y) * 100
-   with NO subtraction anywhere: (part / whole) * 100.
+5b. "percentage difference between X and Y as of DATE" => ((X - Y) / Y) * 100 with X = first named
+   value, Y = second named value, BOTH read from the SAME date column (two rows), never from two
+   different dates. scale must be "percent".
+6. "as a percentage of" / "percentage constitution" / "share of" / "part of" / "X as a percentage
+   of the total ..." => (part / whole) * 100 with NO subtraction anywhere. The whole is the Total
+   the question names; if it names no period for it, use the Total row/column of the SAME period
+   as the part. A "Total" row in the table is valid evidence: never ABSTAIN because a total seems
+   missing.
 7. "sum"/"total" => add one value per named row. "average" => add them and divide by the count.
    Never insert numbers that are not written in the evidence.
 8. Never rescale numbers. If the header says "(in thousands)" and a cell shows 4,500, the answer is
@@ -37,7 +44,9 @@ _RULES = """STRICT RULES:
 9. The SCALE HINT in the message is advisory: the header of the row you used is authoritative.
    If the cells you used are written with a "%", scale must be "percent".
 10. scale is one of: "percent", "thousand", "million", "billion", or null (unitless: ratios,
-   per share, counts, values taken directly from a % cell). Averages keep the operands' unit.
+   per share, counts, plain prices/amounts with no unit label, values taken directly from a % cell).
+   Averages keep the operands' unit. Never declare "thousand"/"million"/"billion" unless the row
+   header you used explicitly carries that unit (e.g. "(In thousands)", "$M", "£m").
 11. Percentages are expressed in percentage points (15.4 for 15.4%, never 0.154).
 12. If the year/column/value required is NOT available, answer "ABSTAIN" with expression "".
    ABSTAIN only for genuinely missing evidence, never because the calculation is hard.
@@ -72,10 +81,14 @@ b) TEMPORAL ORDER: the subtraction must be value(MOST RECENT YEAR) - value(OLDES
    If the question says "in 2019 from 2018" the 2019 value comes first.
 c) SCALE COHERENCE: "percentage change" must use * 100 and scale "percent";
    a plain "change" must keep the table unit; values already in the table unit are never rescaled.
+   "thousand"/"million"/"billion" is only valid when the row/header used carries that unit label
+   (e.g. "(In thousands)", "$M", "£m"); plain prices or amounts with no unit label => scale null.
 d) FORMULA SHAPE:
    - "as a percentage of" / "percentage constitution" / "share of" => (part / whole) * 100 and
      there must be NO subtraction in the expression.
    - "percentage change" => ((new - old) / old) * 100.
+   - "percentage difference between X and Y as of DATE" => ((X - Y) / Y) * 100 with X and Y read
+     from the SAME date column (two rows), never two different dates.
    - a plain "change"/"difference" => exactly one subtraction, no * 100.
 
 Decision:

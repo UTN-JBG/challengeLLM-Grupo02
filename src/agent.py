@@ -408,6 +408,18 @@ def _proposal_from(
         # La pista "percent" sólo aparece si la pregunta pide % / margin / rate,
         # así que se impone como guardrail anti scale_mismatch.
         scale = "percent"
+    if scale in _MAGNITUDES and not evidence_unit_families(
+        case.table, case.paragraphs, case.question
+    ):
+        # Guardrail anti magnitude_10x (patrón dev_010): sin NINGUNA etiqueta
+        # de unidad en la evidencia no hay respaldo para "thousand"/"million"/
+        # "billion" (p. ej. precios $11.44/$9.47 declarados "thousand").
+        trace.add(
+            "scale_unit_guardrail",
+            {"scale": scale},
+            "None (sin etiqueta de unidad en la evidencia)",
+        )
+        scale = None
     reason = str(data.get("reason") or "").strip()
 
     proposal = Proposal(

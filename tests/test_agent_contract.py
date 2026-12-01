@@ -197,6 +197,67 @@ class TestRescaledOperands(unittest.TestCase):
         )
 
 
+class TestScaleUnitGuardrail(unittest.TestCase):
+    """Guardrail anti magnitude_10x (patrón dev_010).
+
+    Si un nodo declara escala magnética pero NO existe ninguna etiqueta de
+    unidad en toda la evidencia, la escala no tiene respaldo y se fuerza a
+    None (precios $11.44/$9.47 declarados "thousand" cuando el GT es None).
+    """
+
+    def test_unlabeled_magnitude_forced_to_none(self) -> None:
+        case = CaseInput(
+            case_id="scale_guard_none",
+            question=(
+                "What is the difference in the high and low prices of the "
+                "common stock in the fourth quarter of 2019?"
+            ),
+            table=[
+                ["", "High", "Low"],
+                ["2019:", "", ""],
+                ["Fourth Quarter", "$11.44", "$9.47"],
+            ],
+            paragraphs=[Paragraph(index=1, text="Common stock price ranges.")],
+        )
+        llm = ScriptedLLM([analyst_response(expression="11.44-9.47", scale="thousand")])
+        out = solve_case(case, llm=llm, config=AgentConfig(level=1))
+
+        self.assertEqual(out.verdict, Verdict.SOLVED)
+        self.assertAlmostEqual(out.primary_value or 0.0, 1.97, places=6)
+        self.assertIsNone(out.scale)
+        self.assertIn(
+            "scale_unit_guardrail",
+            [s.tool_name for s in out.execution_trace],
+        )
+        CaseOutput.model_validate(out.model_dump())
+
+    def test_labeled_magnitude_kept(self) -> None:
+        case = CaseInput(
+            case_id="scale_guard_keep",
+            question="What was the change in total revenue between 2018 and 2019?",
+            table=[
+                ["", "2019", "2018"],
+                ["", "(in thousands)", "(in thousands)"],
+                ["Total revenue", "4,500.5", "4,100.2"],
+            ],
+            paragraphs=[
+                Paragraph(index=1, text="Revenue is reported in thousands.")
+            ],
+        )
+        llm = ScriptedLLM(
+            [analyst_response(expression="4500.5-4100.2", scale="thousand")]
+        )
+        out = solve_case(case, llm=llm, config=AgentConfig(level=1))
+
+        self.assertEqual(out.verdict, Verdict.SOLVED)
+        self.assertAlmostEqual(out.primary_value or 0.0, 400.3, places=6)
+        self.assertEqual(out.scale, "thousand")
+        self.assertNotIn(
+            "scale_unit_guardrail",
+            [s.tool_name for s in out.execution_trace],
+        )
+
+
 class TestLevel3Flow(unittest.TestCase):
     def test_three_nodes_and_telemetry(self) -> None:
         responses = [

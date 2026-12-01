@@ -14,6 +14,7 @@ from src.tools import (  # noqa: E402
     detect_header_rows,
     detect_missing_years,
     detect_scale_hint,
+    evidence_unit_families,
     extract_operands,
     inspect_table,
     normalize_expression,
@@ -303,6 +304,40 @@ class TestMissingYears(unittest.TestCase):
         table = [["", "2019", "2018"], ["Total", "4,785.7", "5,087.6"]]
         self.assertEqual(
             detect_missing_years("What was the change in 2019 from 2018?", table), []
+        )
+
+
+class TestUnitFamilies(unittest.TestCase):
+    """Familias de unidad en TODA la evidencia (guardrail anti magnitude_10x)."""
+
+    def test_curly_apostrophe_thousands_detected(self) -> None:
+        # dev_068 usa "(in 000’s)" con apóstrofo curvo (U+2019).
+        self.assertEqual(
+            evidence_unit_families([], [], "results (in 000’s) for the year"),
+            {"thousand"},
+        )
+
+    def test_capital_dollar_m_detected(self) -> None:
+        # dev_022 usa "$M" en la cabecera: el texto se normaliza a minúsculas.
+        table = [["", "$M", "$M"], ["UK", "83.2", "73.5"]]
+        self.assertIn("million", evidence_unit_families(table, [], ""))
+
+    def test_sterling_m_detected(self) -> None:
+        # dev_113 / dev_140 usan "£m".
+        table = [["", "£m"], ["Net assets", "2,680"]]
+        self.assertIn("million", evidence_unit_families(table, [], ""))
+
+    def test_no_labels_anywhere_returns_empty(self) -> None:
+        # dev_010: precios sin etiqueta de unidad -> el guardrail debe poder
+        # forzar scale=None porque no hay respaldo para "thousand".
+        table = [["", "High", "Low"], ["Fourth Quarter", "$11.44", "$9.47"]]
+        self.assertEqual(
+            evidence_unit_families(
+                table,
+                ["Common stock price ranges by quarter."],
+                "What is the difference in the high and low prices?",
+            ),
+            set(),
         )
 
 
