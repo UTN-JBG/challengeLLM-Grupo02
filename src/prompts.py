@@ -24,10 +24,8 @@ __all__ = [
 
 _RULES = """STRICT RULES:
 1. Operands must come ONLY from the TABLE or the NOTES given below. Never invent numbers.
-2. Identify each column by its HEADER TEXT ("2017", "2019", "March 31, 2019"), never by position:
-   a column labeled 2017 is 2017 even if it is not the first one. Tables are usually, but not always,
-   most-recent-first.
-3. Temporal change = value(MOST RECENT YEAR) - value(OLDEST YEAR), with years matched by header text.
+2. Column order follows the table headers. Financial tables are usually ordered MOST RECENT YEAR FIRST.
+3. Temporal change = value(MOST RECENT YEAR) - value(OLDEST YEAR). Example: 2019 column minus 2018 column.
 4. "change" / "difference" / "increase or decrease" => plain subtraction, keep the table's unit (NO "* 100").
 5. "percentage change" / "percent" => ((new - old) / old) * 100 and scale must be "percent".
 6. "as a percentage of" / "percentage constitution" / "share of" / "part of" => (X / Y) * 100
