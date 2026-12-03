@@ -286,7 +286,9 @@ class TestLevel3Flow(unittest.TestCase):
             ),
         ]
         llm = ScriptedLLM(responses, prompt_tokens=300, completion_tokens=80)
-        out = solve_case(make_case(), llm=llm, config=AgentConfig(level=3))
+        out = solve_case(
+            make_case(), llm=llm, config=AgentConfig(level=3, auditor_mode="always")
+        )
 
         self.assertEqual(out.verdict, Verdict.SOLVED)
         self.assertAlmostEqual(out.primary_value or 0.0, -5.934036, places=6)
@@ -309,9 +311,75 @@ class TestLevel3Flow(unittest.TestCase):
             ),
         ]
         llm = ScriptedLLM(responses)
-        out = solve_case(make_case(), llm=llm, config=AgentConfig(level=3))
+        out = solve_case(
+            make_case(), llm=llm, config=AgentConfig(level=3, auditor_mode="always")
+        )
         self.assertEqual(out.verdict, Verdict.ABSTAIN)
         self.assertIsNone(out.primary_value)
+
+    def test_agreement_skips_auditor_on_conflict_mode(self) -> None:
+        llm = ScriptedLLM([analyst_response(), analyst_response()])
+        out = solve_case(make_case(), llm=llm, config=AgentConfig(level=3))
+        self.assertEqual(out.verdict, Verdict.SOLVED)
+        self.assertEqual(out.usage.llm_calls, 2)
+        self.assertAlmostEqual(out.primary_value or 0.0, -5.934036, places=6)
+
+    def test_conflict_calls_auditor(self) -> None:
+        wrong = json.dumps(
+            {
+                "action": "final",
+                "verdict": "SOLVED",
+                "expression": "(144.7-137.2)/137.2*100",
+                "scale": "percent",
+                "reason": "x",
+            }
+        )
+        llm = ScriptedLLM([analyst_response(), wrong, analyst_response()])
+        out = solve_case(make_case(), llm=llm, config=AgentConfig(level=3))
+        self.assertEqual(out.usage.llm_calls, 3)
+        self.assertAlmostEqual(out.primary_value or 0.0, -5.934036, places=6)
+
+    def test_reversed_subtraction_is_fixed(self) -> None:
+        reversed_resp = json.dumps(
+            {
+                "verdict": "SOLVED",
+                "expression": "(5087.6-4785.7)/4785.7*100",
+                "scale": "percent",
+                "reason": "x",
+            }
+        )
+        llm = ScriptedLLM([reversed_resp])
+        out = solve_case(make_case(), llm=llm, config=AgentConfig(level=1))
+        self.assertEqual(out.verdict, Verdict.SOLVED)
+        self.assertAlmostEqual(out.primary_value or 0.0, -5.934036, places=6)
+        self.assertIn(
+            "enforce_temporal_order", [s.tool_name for s in out.execution_trace]
+        )
+
+    def test_difference_of_percent_cells_has_no_times_100(self) -> None:
+        case = CaseInput(
+            case_id="test_pp",
+            question="What was the change in the risk-free interest rate between 2018 and 2019?",
+            table=[["", "2019", "2018"], ["Risk-free interest rate", "2.0%", "1.2%"]],
+            paragraphs=[],
+        )
+        resp = analyst_response(expression="(2.0-1.2)*100", scale="percent")
+        out = solve_case(case, llm=ScriptedLLM([resp]), config=AgentConfig(level=1))
+        self.assertEqual(out.verdict, Verdict.SOLVED)
+        self.assertAlmostEqual(out.primary_value or 0.0, 0.8, places=6)
+        self.assertIn(
+            "percent_points_guardrail", [s.tool_name for s in out.execution_trace]
+        )
+
+    def test_missing_year_forces_abstain(self) -> None:
+        case = make_case()
+        case = case.model_copy(
+            update={"question": "What was the percentage change in total emissions between 2017 and 2019?"}
+        )
+        llm = ScriptedLLM([analyst_response()])
+        out = solve_case(case, llm=llm, config=AgentConfig(level=1))
+        self.assertEqual(out.verdict, Verdict.ABSTAIN)
+        self.assertGreaterEqual(out.usage.llm_calls, 1)
 
 
 class TestEvaluatorAcceptance(unittest.TestCase):

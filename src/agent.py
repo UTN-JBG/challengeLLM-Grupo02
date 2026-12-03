@@ -34,15 +34,26 @@ try:
     from .schemas import CaseInput, CaseOutput, ExecutionStep, Verdict
     from .telemetry import UsageTracker
     from .tools import (
+        align_expression_with_question,
         detect_missing_years,
         detect_scale_hint,
+        enforce_temporal_order,
         evidence_unit_families,
+        focus_table_on_asked_years,
         inspect_table,
         normalize_expression,
+        operands_are_percent_cells,
+        operands_from_unrelated_rows,
+        operands_only_in_table,
+        operands_outside_asked_years,
+        strip_times_100,
+        RATIO_QUESTION_RE,
+        _DIMENSIONLESS_RE,
         rescale_operands_to_evidence,
         safe_calculate,
         search_notes,
         verify_operands_grounded_in_evidence,
+        years_missing_everywhere,
     )
 except ImportError:  # pragma: no cover - ejecución como paquete plano
     import prompts as prompts_mod
@@ -50,15 +61,26 @@ except ImportError:  # pragma: no cover - ejecución como paquete plano
     from schemas import CaseInput, CaseOutput, ExecutionStep, Verdict
     from telemetry import UsageTracker
     from tools import (
+        align_expression_with_question,
         detect_missing_years,
         detect_scale_hint,
+        enforce_temporal_order,
         evidence_unit_families,
+        focus_table_on_asked_years,
         inspect_table,
         normalize_expression,
+        operands_are_percent_cells,
+        operands_from_unrelated_rows,
+        operands_only_in_table,
+        operands_outside_asked_years,
+        strip_times_100,
+        RATIO_QUESTION_RE,
+        _DIMENSIONLESS_RE,
         rescale_operands_to_evidence,
         safe_calculate,
         search_notes,
         verify_operands_grounded_in_evidence,
+        years_missing_everywhere,
     )
 
 __all__ = ["AgentConfig", "solve_case", "Proposal"]
@@ -81,6 +103,13 @@ def _env_float(name: str, default: float) -> float:
         return float(raw) if raw is not None else default
     except ValueError:
         return default
+
+
+def _env_flag(name: str, default: bool) -> bool:
+    raw = _env(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() not in {"0", "false", "no", "off"}
 
 
 def _env_int(name: str, default: int) -> int:
@@ -106,12 +135,24 @@ class AgentConfig:
     max_tokens: int = 220
     temperature: float = 0.0
     use_investigator: bool = True
-    auditor_mode: str = "always"  # "always" | "on_conflict"
+    # "on_conflict": el Auditor solo arbitra cuando Analista e Investigador no
+    # coinciden. Con "always" un 7B reescribía respuestas ya consensuadas y
+    # correctas (wrong_extraction / abstain_cautious en la calibración ciega).
+    auditor_mode: str = "on_conflict"  # "always" | "on_conflict"
     max_tool_rounds: int = 1
-    fast_path_rows: int = 20
-    fast_path_paragraphs: int = 5
-    notes_top_k: int = 3
+    # Las notas completas entran siempre que no superen este tamaño: en dev_set
+    # el máximo es ~8.4k caracteres (~2.5k tokens), muy por debajo de n_ctx.
+    # Antes se recortaba a top_k=3 en el 27% de los casos y se perdía el
+    # párrafo clave de preguntas table-text.
+    notes_full_max_chars: int = 20000
+    notes_top_k: int = 6
     trace_output_limit: int = 700
+    # Guardrails deterministas finales
+    enforce_temporal: bool = True
+    abstain_on_missing_year: bool = True
+    # Abstenerse si un operando sale de una fila sin relación con la pregunta
+    # (error de extracción: -1 -> 0).
+    row_guardrail: bool = True
 
     @classmethod
     def from_env(cls) -> "AgentConfig":
@@ -130,8 +171,12 @@ class AgentConfig:
             max_tokens=_env_int("LLM_MAX_TOKENS", 220),
             temperature=_env_float("AGENT_TEMPERATURE", 0.0),
             use_investigator=use_investigator,
-            auditor_mode=(_env("AUDITOR_MODE", "always") or "always").lower(),
+            auditor_mode=(_env("AUDITOR_MODE", "on_conflict") or "on_conflict").lower(),
             max_tool_rounds=_env_int("AGENT_MAX_TOOL_ROUNDS", 1),
+            notes_full_max_chars=_env_int("NOTES_FULL_MAX_CHARS", 20000),
+            enforce_temporal=_env_flag("ENFORCE_TEMPORAL_ORDER", True),
+            abstain_on_missing_year=_env_flag("ABSTAIN_ON_MISSING_YEAR", True),
+            row_guardrail=_env_flag("ROW_GUARDRAIL", True),
         )
 
 
@@ -177,6 +222,8 @@ class Proposal:
     value: float | None = None
     grounded: bool = False
     missing: list[str] = field(default_factory=list)
+    year_errors: list[str] = field(default_factory=list)
+    row_errors: list[str] = field(default_factory=list)
     raw: dict[str, Any] = field(default_factory=dict)
 
     @property
@@ -244,11 +291,11 @@ def _build_notes_view(case: CaseInput, cfg: AgentConfig) -> tuple[str, str]:
     if not paragraphs:
         return "NO_PARAGRAPHS_AVAILABLE", "none"
 
-    if len(paragraphs) <= cfg.fast_path_paragraphs and len(case.table) <= cfg.fast_path_rows:
+    if sum(len(p["text"]) for p in paragraphs) <= cfg.notes_full_max_chars:
         view = "\n".join(
             f"[Paragraph {p['index']}] {p['text']}" for p in paragraphs
         )
-        return view, "fast_path"
+        return view, "full"
 
     # Casos largos: focalización léxica + preservación de notas de escala y footnotes
     selected: dict[int, dict[str, Any]] = {}
@@ -281,23 +328,38 @@ class CaseContext:
     scale_hint: str | None
     missing_years: list[str]
     retrieval: str
+    missing_everywhere: list[str] = field(default_factory=list)
+    # Vista de la tabla solo con las columnas de los años pedidos (para el LLM).
+    focus_table: list[list[str]] = field(default_factory=list)
 
 
 def _build_context(case: CaseInput, cfg: AgentConfig, trace: _Trace) -> CaseContext:
-    table_view = inspect_table(case.table, row_query=None, max_rows=60)
-    trace.add("inspect_table", {"row_query": None}, table_view)
+    focus_table, dropped_years = focus_table_on_asked_years(case.table, case.question)
+    table_view = inspect_table(focus_table, row_query=None, max_rows=60)
+    if dropped_years:
+        table_view += (
+            f"\n(Columns for years {dropped_years} hidden: the question does not ask about them.)"
+        )
+    trace.add(
+        "inspect_table",
+        {"row_query": None, "hidden_years": dropped_years},
+        table_view,
+    )
     notes_view, retrieval = _build_notes_view(case, cfg)
     trace.add(
         "search_notes",
         {"query": case.question, "retrieval": retrieval},
         notes_view,
     )
+    missing_years = detect_missing_years(case.question, case.table)
     return CaseContext(
         table_view=table_view,
         notes_view=notes_view,
         scale_hint=detect_scale_hint(case.table, case.paragraphs, case.question),
-        missing_years=detect_missing_years(case.question, case.table),
+        missing_years=missing_years,
         retrieval=retrieval,
+        missing_everywhere=years_missing_everywhere(missing_years, case.paragraphs),
+        focus_table=focus_table,
     )
 
 
@@ -389,6 +451,49 @@ def _brief(data: dict[str, Any]) -> str:
         return str(data)[:400]
 
 
+def _resolve_scale(
+    expression: str,
+    scale: str | None,
+    case: CaseInput,
+    ctx: CaseContext,
+    trace: _Trace,
+) -> tuple[str, str | None]:
+    """Escala final determinista; la del LLM solo decide cuando no hay pista.
+
+    En la corrida de dev_set el 7B declaraba "million" sobre tablas en miles y
+    "percent" en preguntas de *proportion* (13 casos, -26 pts). La pista de
+    ``detect_scale_hint`` acierta 130/135 en dev_set, así que manda ella.
+    """
+    original = scale
+    if expression and "/" not in expression and operands_are_percent_cells(
+        expression, case.table
+    ):
+        # Suma/resta de celdas que ya están en % ("2.0% - 1.2%"): el resultado
+        # va en puntos porcentuales, sin "* 100" (dev: 6/6 GT así; el 7B
+        # escribía "(4.7-5.3)*100").
+        stripped = strip_times_100(expression)
+        if stripped != expression:
+            trace.add("percent_points_guardrail", {"expression": expression}, stripped)
+            expression = stripped
+    if ctx.scale_hint != "percent" and RATIO_QUESTION_RE.search(case.question or ""):
+        # "proportion of X over Y" / "ratio of A to B": cociente crudo, sin %.
+        stripped = strip_times_100(expression)
+        if stripped != expression:
+            trace.add("ratio_guardrail", {"expression": expression}, stripped)
+        return stripped, None
+    if ctx.scale_hint == "percent":
+        scale = "percent"
+    elif expression and operands_are_percent_cells(expression, case.table):
+        scale = "percent"
+    elif ctx.scale_hint in _MAGNITUDES:
+        scale = ctx.scale_hint
+    elif ctx.scale_hint is None and _DIMENSIONLESS_RE.search(case.question or ""):
+        scale = None
+    if scale != original:
+        trace.add("scale_resolution", {"llm_scale": original, "hint": ctx.scale_hint}, str(scale))
+    return expression, scale
+
+
 def _proposal_from(
     data: dict[str, Any],
     source: str,
@@ -399,6 +504,15 @@ def _proposal_from(
     """Normaliza un JSON de nodo en una ``Proposal`` (sin ejecutar aritmética)."""
     verdict = _coerce_verdict(data.get("verdict"))
     expression = str(data.get("expression") or "").strip()
+    if expression and _env_flag("SHAPE_GUARDRAIL", True):
+        aligned, rule = align_expression_with_question(expression, case.question, case.table)
+        if rule:
+            trace.add(rule, {"expression": expression}, aligned)
+            expression = aligned
+            if rule == "average_shape" and "scale" in data:
+                # La escala que declaró el modelo era la de su fórmula anterior
+                # (p. ej. "percent" de una variación): manda la pista del caso.
+                data = {k: v for k, v in data.items() if k != "scale"}
     if "scale" in data:
         # Escala explícita del modelo: un null explícito se respeta (casos "per share")
         scale = _coerce_scale(data.get("scale"))
@@ -420,6 +534,7 @@ def _proposal_from(
             "None (sin etiqueta de unidad en la evidencia)",
         )
         scale = None
+    expression, scale = _resolve_scale(expression, scale, case, ctx, trace)
     reason = str(data.get("reason") or "").strip()
 
     proposal = Proposal(
@@ -437,12 +552,33 @@ def _proposal_from(
     grounded, missing = verify_operands_grounded_in_evidence(
         expression, case.table, case.paragraphs
     )
+    wrong_years = operands_outside_asked_years(expression, case.table, case.question)
+    if grounded and wrong_years:
+        grounded = False
+        proposal.year_errors = wrong_years
+    wrong_rows: list[str] = []
+    if grounded and _env_flag("ROW_GUARDRAIL", True):
+        wrong_rows = operands_from_unrelated_rows(expression, case.table, case.question)
+        if wrong_rows:
+            grounded = False
+            proposal.row_errors = wrong_rows
     proposal.grounded = grounded
-    proposal.missing = missing
+    proposal.missing = missing or wrong_years or wrong_rows
+    # Valor tentativo (mismas normalizaciones que _finalize) para que el
+    # arbitraje pueda comparar propuestas. Antes nunca se asignaba: `solved`
+    # era siempre False y el Investigador quedaba ignorado.
+    candidate_expr = _percent_fix(expression, scale)
+    candidate_expr, _ = enforce_temporal_order(
+        candidate_expr, case.table, case.paragraphs, case.question
+    )
+    try:
+        proposal.value = safe_calculate(normalize_expression(candidate_expr))
+    except ValueError:
+        proposal.value = None
     trace.add(
         "verify_operands_grounded_in_evidence",
         {"expression": expression},
-        f"grounded={grounded} missing={missing}",
+        f"grounded={grounded} missing={missing} value={proposal.value}",
     )
     return proposal
 
@@ -459,11 +595,26 @@ def _retry_on_grounding_error(
     """Un reintento con feedback concreto cuando el modelo alucinó un operando."""
     if proposal.grounded or not runner.has_time():
         return None
-    feedback = (
-        f"[GROUNDING ERROR] These operands are NOT in the evidence: {proposal.missing}. "
-        "Rebuild the expression using ONLY numbers present in the TABLE or NOTES above, "
-        "or answer {\"verdict\":\"ABSTAIN\"} if the required evidence is missing."
-    )
+    if proposal.year_errors:
+        feedback = (
+            f"[WRONG COLUMN] These operands come from a year the question does NOT ask about: "
+            f"{proposal.year_errors}. Question: {case.question!r}. Use the COLUMN YEARS line: "
+            "take each value from the column of the year the question names, then rebuild "
+            "the expression. Return the corrected JSON object."
+        )
+    elif proposal.row_errors:
+        feedback = (
+            f"[WRONG ROW] These operands come from table rows the question does NOT ask about: "
+            f"{proposal.row_errors}. Question: {case.question!r}. Find the row whose label "
+            "matches what the question asks for and take the values from that row, then "
+            "rebuild the expression. Return the corrected JSON object."
+        )
+    else:
+        feedback = (
+            f"[GROUNDING ERROR] These operands are NOT in the evidence: {proposal.missing}. "
+            "Rebuild the expression using ONLY numbers present in the TABLE or NOTES above, "
+            "or answer {\"verdict\":\"ABSTAIN\"} if the required evidence is missing."
+        )
     return runner.ask(
         [*messages, {"role": "assistant", "content": _brief(proposal.raw)},
          {"role": "user", "content": feedback}],
@@ -491,7 +642,7 @@ def _run_investigator(
         and runner.has_time()
     ):
         rounds += 1
-        messages = _apply_tool(data, messages, case, trace)
+        messages = _apply_tool(data, messages, case, trace, ctx.focus_table)
         data = runner.ask(messages, stage=f"investigator_r{rounds}", trace=trace)
 
     if data is None:
@@ -504,12 +655,15 @@ def _apply_tool(
     messages: list[dict[str, str]],
     case: CaseInput,
     trace: _Trace,
+    focus_table: list[list[str]] | None = None,
 ) -> list[dict[str, str]]:
     """Ejecuta la tool pedida por el investigador y devuelve los mensajes nuevos."""
     tool = str(data.get("tool") or "").lower()
     args = data.get("args") if isinstance(data.get("args"), dict) else {}
     if tool == "inspect_table":
-        output = inspect_table(case.table, row_query=str(args.get("row_query") or ""))
+        output = inspect_table(
+            focus_table or case.table, row_query=str(args.get("row_query") or "")
+        )
     elif tool == "search_notes":
         output = search_notes(_paragraph_dicts(case), str(args.get("query") or case.question))
     else:
@@ -530,14 +684,16 @@ def _arbitrate(cands: list[Proposal]) -> tuple[Proposal | None, bool]:
         abstains = [c for c in cands if c.verdict == Verdict.ABSTAIN]
         chosen = abstains[0] if abstains else None
         return chosen, False
-    if len(solved) == len(cands) and all(
-        _close(float(solved[0].value), float(s.value)) for s in solved[1:]
-    ):
-        return solved[0], False
-    # Conflicto: alguna se abstuvo o los valores no coinciden
-    grounded = [c for c in solved if c.grounded]
     if len(cands) == 1:
         return solved[0], False
+    if len(solved) == len(cands) and all(
+        _close(float(solved[0].value), float(s.value)) and s.scale == solved[0].scale
+        for s in solved[1:]
+    ):
+        agreed = [s for s in solved if s.grounded]
+        return (agreed[0] if agreed else solved[0]), False
+    # Conflicto: alguna se abstuvo o los valores/escala no coinciden
+    grounded = [c for c in solved if c.grounded]
     if not grounded and len(solved) == 1:
         return solved[0], True
     if len(grounded) == 1:
@@ -550,6 +706,14 @@ def _percent_fix(expr: str, scale: str | None) -> str:
     if scale != "percent" or "/" not in expr:
         return expr
     if re.search(r"\*\s*100(?:\.0+)?\b", expr) or re.search(r"\b100(?:\.0+)?\s*\*", expr):
+        return expr
+    # Promedios de valores ya porcentuales ("(55 + 50)/2"): dividir por un
+    # conteo no produce un cociente 0-1, así que no lleva "* 100".
+    divisors = re.findall(r"/\s*(\(?[\d.]+\)?)", expr)
+    if divisors and all(
+        re.fullmatch(r"\(?\d{1,2}\)?", d) and 1 < int(d.strip("()")) <= 12
+        for d in divisors
+    ):
         return expr
     return f"({expr}) * 100"
 
@@ -567,7 +731,9 @@ def _finalize(
     case: CaseInput,
     ctx: CaseContext,
     trace: _Trace,
+    cfg: AgentConfig | None = None,
 ) -> FinalAnswer:
+    cfg = cfg or AgentConfig()
     if proposal is None:
         return FinalAnswer(Verdict.ABSTAIN, None, None, "ABSTAIN: sin propuesta válida del agente.")
 
@@ -578,6 +744,17 @@ def _finalize(
         )
 
     expression = _percent_fix(proposal.expression, proposal.scale)
+    if cfg.enforce_temporal:
+        reordered, changed = enforce_temporal_order(
+            expression, case.table, case.paragraphs, case.question
+        )
+        if changed:
+            trace.add(
+                "enforce_temporal_order",
+                {"expression": expression},
+                f"{reordered}  # reciente - base",
+            )
+            expression = reordered
     grounded, missing = verify_operands_grounded_in_evidence(
         expression, case.table, case.paragraphs
     )
@@ -625,6 +802,50 @@ def _finalize(
             None,
             f"ABSTAIN: operandos sin respaldo en la evidencia {missing}",
         )
+
+    wrong_years = operands_outside_asked_years(expression, case.table, case.question)
+    if wrong_years:
+        # Valor tomado de una columna de un año que la pregunta no pide:
+        # casi seguro -1.0; abstenerse vale 0.
+        trace.add("year_column_guardrail", {"expression": expression}, f"ABSTAIN {wrong_years}")
+        return FinalAnswer(
+            Verdict.ABSTAIN,
+            None,
+            None,
+            f"ABSTAIN: operandos de años no pedidos {wrong_years}",
+        )
+
+    if cfg.row_guardrail:
+        wrong_rows = operands_from_unrelated_rows(expression, case.table, case.question)
+        if wrong_rows:
+            # Operando de una fila sin ninguna palabra en común con la pregunta:
+            # error de extracción casi seguro (-1.0); abstenerse vale 0.
+            trace.add("row_guardrail", {"expression": expression}, f"ABSTAIN {wrong_rows}")
+            return FinalAnswer(
+                Verdict.ABSTAIN,
+                None,
+                None,
+                f"ABSTAIN: operandos de filas no relacionadas con la pregunta {wrong_rows}",
+            )
+
+    if cfg.abstain_on_missing_year and ctx.missing_years:
+        # Columna amputada: la pregunta pide un año que la tabla no tiene.
+        # Solo se acepta si el modelo tomó algún operando de las notas.
+        if ctx.missing_everywhere or operands_only_in_table(expression, case.table):
+            trace.add(
+                "missing_year_guardrail",
+                {
+                    "missing_in_table": ctx.missing_years,
+                    "missing_everywhere": ctx.missing_everywhere,
+                },
+                "ABSTAIN",
+            )
+            return FinalAnswer(
+                Verdict.ABSTAIN,
+                None,
+                None,
+                f"ABSTAIN: la evidencia no contiene el/los año(s) {ctx.missing_years}",
+            )
 
     cleaned = normalize_expression(expression)
     try:
@@ -708,12 +929,26 @@ def solve_case(
                 max_tokens=max(cfg.max_tokens, 240),
             )
             if audit_data is not None:
-                final_cand = _proposal_from(
+                audited = _proposal_from(
                     audit_data, "auditor", case_input, ctx, trace
                 )
+                if (
+                    audited.verdict == Verdict.SOLVED
+                    and not audited.grounded
+                    and fallback.verdict == Verdict.SOLVED
+                    and fallback.grounded
+                ):
+                    # El auditor "corrigió" con un número inexistente: se
+                    # conserva la propuesta respaldada en evidencia.
+                    trace.add(
+                        "auditor_rejected",
+                        {"missing": audited.missing},
+                        f"se mantiene {fallback.source}",
+                    )
+                else:
+                    final_cand = audited
 
-    answer = _finalize(final_cand, case_input, ctx, trace)
-
+    answer = _finalize(final_cand, case_input, ctx, trace, cfg)
     return CaseOutput(
         case_id=case_input.case_id,
         verdict=answer.verdict,

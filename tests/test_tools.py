@@ -11,6 +11,14 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from src.tools import (  # noqa: E402
+    align_expression_with_question,
+    focus_table_on_asked_years,
+    column_years,
+    enforce_temporal_order,
+    operands_from_unrelated_rows,
+    operands_outside_asked_years,
+    strip_times_100,
+    years_missing_everywhere,
     detect_header_rows,
     detect_missing_years,
     detect_scale_hint,
@@ -339,6 +347,270 @@ class TestUnitFamilies(unittest.TestCase):
             ),
             set(),
         )
+
+
+class TestTemporalOrder(unittest.TestCase):
+    TABLE = [
+        ["", "2019", "2018"],
+        ["", "$M", "$M"],
+        ["Revenue", "1,200", "1,000"],
+        ["Cash used", "(618)", "(3,908)"],
+    ]
+
+    def test_column_years(self) -> None:
+        self.assertEqual(column_years(self.TABLE), {1: 2019, 2: 2018})
+
+    def test_reversed_change_is_swapped(self) -> None:
+        expr, changed = enforce_temporal_order(
+            "1000 - 1200", self.TABLE, [], "What was the change in revenue?"
+        )
+        self.assertTrue(changed)
+        self.assertEqual(safe_calculate(expr), 200.0)
+
+    def test_percentage_change_swaps_denominator(self) -> None:
+        expr, changed = enforce_temporal_order(
+            "(1000-1200)/1200*100", self.TABLE, [], "What was the percentage change in revenue?"
+        )
+        self.assertTrue(changed)
+        self.assertAlmostEqual(safe_calculate(expr), 20.0)
+
+    def test_correct_order_untouched(self) -> None:
+        expr, changed = enforce_temporal_order(
+            "1200 - 1000", self.TABLE, [], "What was the change in revenue?"
+        )
+        self.assertFalse(changed)
+
+    def test_negative_cells_untouched(self) -> None:
+        _, changed = enforce_temporal_order(
+            "3908 - 618", self.TABLE, [], "What is the difference in cash used?"
+        )
+        self.assertFalse(changed)
+
+    def test_non_temporal_question_untouched(self) -> None:
+        _, changed = enforce_temporal_order(
+            "1000 - 1200", self.TABLE, [], "What is the sum of revenue?"
+        )
+        self.assertFalse(changed)
+
+    def test_paragraph_years(self) -> None:
+        paragraphs = [{"index": 1, "text": "Sales rose to $6.1 million in 2019 from $5.2 million in 2018."}]
+        expr, changed = enforce_temporal_order(
+            "5.2 - 6.1", [["", "x"]], paragraphs, "What was the change in sales?"
+        )
+        self.assertTrue(changed)
+        self.assertAlmostEqual(safe_calculate(expr), 0.9)
+
+
+class TestTemporalOrderLayouts(unittest.TestCase):
+    """Formatos de tabla que el guardrail de signo no leía antes."""
+
+    def _fixed(self, expr, table, question, paragraphs=()):
+        out, changed = enforce_temporal_order(expr, table, list(paragraphs), question)
+        return changed, safe_calculate(out)
+
+    def test_stacked_sections_by_date(self) -> None:
+        table = [
+            ["", "Gross", "Net"],
+            ["December 31, 2019", "", ""],
+            ["Total", "$19,731", "$19,493"],
+            ["December 31, 2018", "", ""],
+            ["Total", "$15,568", "$15,330"],
+        ]
+        changed, value = self._fixed("15568 - 19731", table, "What was the change in gross total?")
+        self.assertTrue(changed)
+        self.assertEqual(value, 4163.0)
+
+    def test_fy_short_headers(self) -> None:
+        table = [["Emissions from:", "FY19", "FY18"], ["Scope 1", "59,495", "66,336"]]
+        changed, value = self._fixed(
+            "66336 - 59495", table, "What is the change in Scope 1 from FY18 to FY19?"
+        )
+        self.assertTrue(changed)
+        self.assertEqual(value, -6841.0)
+
+    def test_merged_year_header(self) -> None:
+        table = [
+            ["", "Fiscal Year 2018", "", "Fiscal Year 2017", ""],
+            ["", "Net Sales", "% of Total", "Net Sales", "% of Total"],
+            ["APAC", "$479,987", "40.0%", "$288,764", "38.1%"],
+        ]
+        changed, value = self._fixed("38.1 - 40.0", table, "What was the change in % of APAC?")
+        self.assertTrue(changed)
+        self.assertAlmostEqual(value, 1.9)
+
+    def test_quarter_columns(self) -> None:
+        table = [
+            ["", "First", "Second", "Third"],
+            ["", "Quarter", "Quarter", "Quarter"],
+            ["Revenues", "$ 94,888", "$ 96,037", "$ 88,495"],
+        ]
+        changed, value = self._fixed(
+            "94888 - 96037", table, "What is the change in revenues between the second and first quarter?"
+        )
+        self.assertTrue(changed)
+        self.assertEqual(value, 1149.0)
+
+    def test_negative_elsewhere_does_not_block(self) -> None:
+        table = [
+            ["", "2019", "2018"],
+            ["Gross deferred tax assets", "38,771", "38,721"],
+            ["Valuation allowance", "(38,771)", "(37,103)"],
+        ]
+        changed, _ = self._fixed(
+            "(38721-38771)/38771*100", table, "What is the percentage change in gross deferred tax assets?"
+        )
+        self.assertTrue(changed)
+
+    def test_parenthetical_prior_year_in_notes(self) -> None:
+        paragraphs = [{"index": 1, "text": "Costs amounting to $4.3 million in total (2018 $19.6 million)."}]
+        changed, value = self._fixed(
+            "19.6 - 4.3", [["", "x"]], "What was the change in costs between 2018 and 2019?", paragraphs
+        )
+        self.assertTrue(changed)
+        self.assertAlmostEqual(value, -15.3)
+
+
+class TestUnrelatedRows(unittest.TestCase):
+    TABLE = [
+        ["", "2019", "2018"],
+        ["Revenue", "1,200", "1,000"],
+        ["Cost of sales", "700", "650"],
+        ["Total operating income", "302", "148"],
+    ]
+
+    def test_operand_from_neighbor_row_flagged(self) -> None:
+        bad = operands_from_unrelated_rows("700 - 1000", self.TABLE, "What was the change in revenue?")
+        self.assertEqual(bad, ["700 (row 'Cost of sales')"])
+
+    def test_matching_rows_pass(self) -> None:
+        self.assertEqual(
+            operands_from_unrelated_rows("(302-148)/148*100", self.TABLE,
+                                         "Percentage change in total operating income?"),
+            [],
+        )
+
+    def test_operand_only_in_notes_ignored(self) -> None:
+        self.assertEqual(
+            operands_from_unrelated_rows("55 - 1000", self.TABLE, "What was the change in revenue?"),
+            [],
+        )
+
+
+class TestQuestionShape(unittest.TestCase):
+    TABLE = [
+        ["", "2019", "2018"],
+        ["Total operating income", "302", "148"],
+        ["Voyage expenses", "(141,770)", "(165,012)"],
+        ["Margin", "2.0%", "1.2%"],
+    ]
+
+    def _run(self, expr, question):
+        out, rule = align_expression_with_question(expr, question, self.TABLE)
+        return rule, safe_calculate(normalize_expression(out))
+
+    def test_percentage_change_without_ratio(self) -> None:
+        rule, value = self._run("302 - 148", "What was the percentage change in Total operating income?")
+        self.assertEqual(rule, "percent_change_shape")
+        self.assertAlmostEqual(value, 104.054054, places=5)
+
+    def test_percent_cells_left_as_points(self) -> None:
+        rule, _ = self._run("2.0 - 1.2", "What was the percentage change in margin?")
+        self.assertIsNone(rule)
+
+    def test_average_question_with_change_formula(self) -> None:
+        rule, value = self._run("(302 - 148)/148 * 100", "What was the average operating income?")
+        self.assertEqual(rule, "average_shape")
+        self.assertEqual(value, 225.0)
+
+    def test_average_of_negative_expense_cells(self) -> None:
+        rule, value = self._run("(-141770 + -165012)/2", "What is the average voyage expenses in 2018 and 2019?")
+        self.assertEqual(rule, "average_shape")
+        self.assertEqual(value, 153391.0)
+
+    def test_correct_average_untouched(self) -> None:
+        rule, _ = self._run("(302 + 148) / 2", "What is the average operating income?")
+        self.assertIsNone(rule)
+
+    def test_weighted_average_wording_untouched(self) -> None:
+        rule, _ = self._run("302 - 148", "What was the change in the diluted weighted-average shares?")
+        self.assertIsNone(rule)
+
+
+class TestYearColumnsAndScale(unittest.TestCase):
+    TABLE = [["", "2019", "2018", "2017"], ["Revenue", "1,614", "1,761", "1,429"]]
+
+    def test_operand_from_unasked_year(self) -> None:
+        bad = operands_outside_asked_years(
+            "(1614-1761)/1761*100", self.TABLE, "Percentage change from 2017 to 2018?"
+        )
+        self.assertEqual(bad, ["1614 (column 2019)"])
+
+    def test_range_allows_middle_year(self) -> None:
+        self.assertEqual(
+            operands_outside_asked_years(
+                "(1614+1761+1429)/3", self.TABLE, "Average revenue from 2017 to 2019?"
+            ),
+            [],
+        )
+
+    def test_strip_times_100(self) -> None:
+        self.assertEqual(strip_times_100("(2641/3025)*100"), "2641/3025")
+        self.assertEqual(strip_times_100("2641/3025"), "2641/3025")
+
+    def test_unit_inferred_from_narrative(self) -> None:
+        table = [["", "2019", "2018"], ["Net income", "$24,193", "$20,402"]]
+        paragraphs = [{"index": 1, "text": "Net income was $24.2 million in 2019 and $20.4 million in 2018."}]
+        self.assertEqual(detect_scale_hint(table, paragraphs, "Average net income?"), "thousand")
+
+    def test_left_quote_thousands(self) -> None:
+        table = [["All figures in USD ‘000", "2019"], ["Revenue", "317,220"]]
+        self.assertEqual(detect_scale_hint(table, [], "Average revenue?"), "thousand")
+
+    def test_per_common_share_is_unitless(self) -> None:
+        table = [["", "2019"], ["Basic", "2.29"]]
+        paragraphs = [{"index": 1, "text": "(in millions except per share data)"}]
+        self.assertIsNone(
+            detect_scale_hint(table, paragraphs, "Change in basic net income per common share?")
+        )
+
+
+class TestMissingEverywhere(unittest.TestCase):
+    def test_year_in_notes_is_not_missing_everywhere(self) -> None:
+        paragraphs = [{"index": 1, "text": "In 2017 the balance was 10."}]
+        self.assertEqual(years_missing_everywhere(["2017", "2016"], paragraphs), ["2016"])
+
+
+class TestFocusTableOnAskedYears(unittest.TestCase):
+    TABLE = [
+        ["", "2019", "2018", "2017"],
+        ["Revenue", "$1,614", "1,761", "1,429"],
+    ]
+
+    def test_hides_years_outside_question(self) -> None:
+        table, hidden = focus_table_on_asked_years(
+            self.TABLE, "What is the percentage change from 2017 to 2018?"
+        )
+        self.assertEqual(hidden, [2019])
+        self.assertEqual(table, [["", "2018", "2017"], ["Revenue", "1,761", "1,429"]])
+
+    def test_single_year_keeps_full_table(self) -> None:
+        # "change in 2019" necesita también 2018.
+        table, hidden = focus_table_on_asked_years(self.TABLE, "What was the change in 2019?")
+        self.assertEqual(hidden, [])
+        self.assertEqual(table, [list(r) for r in self.TABLE])
+
+    def test_range_keeps_intermediate_years(self) -> None:
+        table, hidden = focus_table_on_asked_years(
+            self.TABLE, "What was the average revenue from 2017 to 2019?"
+        )
+        self.assertEqual(hidden, [])
+
+    def test_years_not_in_table_keeps_full_table(self) -> None:
+        # Columna amputada: el guardrail de año faltante necesita la tabla real.
+        table, hidden = focus_table_on_asked_years(
+            self.TABLE, "What was the change between 2015 and 2016?"
+        )
+        self.assertEqual(hidden, [])
 
 
 if __name__ == "__main__":
